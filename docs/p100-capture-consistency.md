@@ -52,9 +52,31 @@ in [Actions run 47119072054](https://github.com/gregvaneyk/nvdriver/actions/runs
   native code-generation audit: pass. IBT enforcement was disabled by the
   selected kernel configuration; that run does not validate the IBT rule.
 
-The later documentation/comment-only commit does not change executable code.
+The follow-up `c2bf0b1066d5012955d2a0e77bda7fe9c56ffc62` changed only
+documentation/comments; its [run 47120784501](https://github.com/gregvaneyk/nvdriver/actions/runs/47120784501)
+passed both jobs again.
 No physical GPU, CUDA context, DMA visibility or production installation was
 tested. The capture regression tests use injected readers, streams and fixtures.
+
+### Final validation after the upstream rebase
+
+The final code revision
+[`fbaeb4271e68973595722688337c652e8a234d4f`](https://github.com/gregvaneyk/nvdriver/commit/fbaeb4271e68973595722688337c652e8a234d4f)
+is based on upstream `e8998a8d7e769438d670ae163ce8a2989e7d7bed`.
+[Run 47123902876](https://github.com/gregvaneyk/nvdriver/actions/runs/47123902876)
+completed successfully on 3 December 2026 at 16:14 SAST / 14:14 UTC.
+Both host and kernel jobs passed, including warnings-denied Clippy, all 17
+capture regressions, the 31 gate fixtures, the C probe's static analysis and
+offline self-test, module compilation and the native code-generation audit.
+The workspace now has **1,307 passing tests, zero failures and 150 ignored
+tests** after upstream's additional tests. The auto static gate still records
+`ibt_gate_enforced=false`; this branch does not claim an enforced-IBT run.
+
+The rebased capture implementation is unchanged from the tested fix. The
+workflow's formatting baseline follows the new upstream revision and excludes
+documentation-only pushes. The final documentation commit leaves the tested
+executable files unchanged. This branch did not run QEMU or any physical GPU
+experiment; the separate diagnostic branch records its own guest results.
 
 ## Reproduce the focused software checks
 
