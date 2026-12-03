@@ -1,0 +1,184 @@
+name: P100 offline development checks
+
+on:
+  push:
+    branches: ['hal/p100-*']
+    paths-ignore: ['docs/**']
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: p100-offline-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_BUILD_JOBS: '2'
+  FORMAT_BASE: e8998a8d7e769438d670ae163ce8a2989e7d7bed
+
+jobs:
+  host-tests:
+    if: github.repository == 'gregvaneyk/nvdriver'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - name: Check out this development commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4, verified 2026-12-03
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Install host-only build prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential binutils kmod python3
+      - name: Install the repository-pinned Rust toolchain
+        run: |
+          toolchain=$(python3 -c 'import tomllib; print(tomllib.load(open("rust-toolchain.toml", "rb"))["toolchain"]["channel"])')
+          rustup toolchain install "$toolchain" --profile minimal --component rustfmt --component clippy --target x86_64-unknown-none
+          rustc --version
+          cargo --version
+          git rev-parse HEAD
+      - name: Check formatting of changed Rust files
+        id: fmt
+        continue-on-error: true
+        run: |
+          python3 - <<'PY'
+          import os
+          import subprocess
+          from pathlib import Path
+          base = os.environ['FORMAT_BASE']
+          subprocess.run(['git', 'cat-file', '-e', base + '^{commit}'], check=True)
+          changed = subprocess.check_output([
+              'git', 'diff', '--name-only', '--diff-filter=ACMR', '-z',
+              base, 'HEAD', '--', '*.rs',
+          ])
+          files = [os.fsdecode(p) for p in changed.split(b'\0') if p]
+          if files:
+              print('Formatting scope: ' + ', '.join(files), flush=True)
+              subprocess.run([
+                  'rustfmt', '--edition', '2024', '--check',
+                  '--config', 'skip_children=true', *files,
+              ], check=True)
+          else:
+              print('No Rust files changed from the pinned investigation baseline.')
+          PY
+      - name: Run Clippy for all workspace targets
+        id: clippy
+        continue-on-error: true
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Run the full Rust workspace test suite
+        id: tests
+        continue-on-error: true
+        run: cargo test --locked --workspace
+      - name: Run focused P100 diagnostic unit tests
+        id: p100_unit
+        if: ${{ !cancelled() && hashFiles('src/nvidia/src/gpu/p100_context_diag.rs') != '' }}
+        continue-on-error: true
+        run: cargo test --locked --workspace --lib gpu::p100_context_diag -- --nocapture
+      - name: Run offline Pascal and static-gate fixture tests
+        id: python
+        continue-on-error: true
+        env:
+          NV_RS_KERNEL_IBT: '1'
+        run: |
+          python3 -m unittest discover -s tests/kernel-module-gate -p 'test_*.py' -v
+          python3 tests/offline/test_oracle_maxwell_pascal.py
+          python3 tests/offline/test_gpfifo_host_time_runlist_and_timeout_oracles.py
+          python3 tests/first-open-verdict/test_runner.py
+          python3 tests/vm/test_result_gate.py
+          python3 tools/generate_hardware.py --check
+      - name: Run the PBENTRY capture regression tests when present
+        id: capture
+        if: ${{ !cancelled() && hashFiles('tests/offline/test_first_pbentry_owned.py') != '' }}
+        continue-on-error: true
+        run: python3 tests/offline/test_first_pbentry_owned.py
+      - name: Compile and analyze the Pascal probe; run only its offline self-test
+        id: c_probe
+        continue-on-error: true
+        run: |
+          mkdir -p target/p100-offline
+          cc -std=c11 -O2 -Wall -Wextra -Werror -fanalyzer tools/pascal_rmapi_fence_probe.c -o target/p100-offline/pascal-rmapi-fence-probe
+          target/p100-offline/pascal-rmapi-fence-probe --self-test
+      - name: Report independent host-check outcomes
+        if: always()
+        env:
+          CHECKS: >-
+            formatting=${{ steps.fmt.outcome }}
+            clippy=${{ steps.clippy.outcome }}
+            workspace_tests=${{ steps.tests.outcome }}
+            p100_unit_tests=${{ steps.p100_unit.outcome }}
+            offline_python=${{ steps.python.outcome }}
+            capture_tests=${{ steps.capture.outcome }}
+            c_probe=${{ steps.c_probe.outcome }}
+        run: |
+          failed=0
+          printf '## Host software checks\n\n| Check | Outcome |\n| --- | --- |\n' >> "$GITHUB_STEP_SUMMARY"
+          for result in $CHECKS; do
+            name="${result%%=*}"
+            outcome="${result#*=}"
+            printf '| %s | %s |\n' "$name" "$outcome" >> "$GITHUB_STEP_SUMMARY"
+            case "$outcome" in success|skipped) ;; *) failed=1 ;; esac
+          done
+          printf '\nSkipped branch-specific tests are not passes. These checks do not validate a physical P100.\n' >> "$GITHUB_STEP_SUMMARY"
+          exit "$failed"
+
+  kernel-build:
+    if: github.repository == 'gregvaneyk/nvdriver'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Check out this development commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4, verified 2026-12-03
+        with:
+          persist-credentials: false
+      - name: Install build prerequisites in the disposable GitHub runner
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential binutils kmod libelf-dev linux-headers-generic python3
+          mapfile -t header_dirs < <(printf '%s\n' /usr/src/linux-headers-*-generic | sort -V)
+          kernel_output="${header_dirs[-1]}"
+          test -d "$kernel_output"
+          test -f "$kernel_output/include/generated/autoconf.h"
+          test -f "$kernel_output/.config"
+          printf 'KERNEL_OUTPUT=%s\nKERNEL_SOURCES=%s\nKERNEL_UNAME=%s\n' "$kernel_output" "$kernel_output" "${kernel_output##*/linux-headers-}" >> "$GITHUB_ENV"
+          printf 'Building against installed headers: %s\n' "$kernel_output"
+      - name: Install the repository-pinned Rust toolchain
+        run: |
+          toolchain=$(python3 -c 'import tomllib; print(tomllib.load(open("rust-toolchain.toml", "rb"))["toolchain"]["channel"])')
+          rustup toolchain install "$toolchain" --profile minimal --component rustfmt --component clippy --target x86_64-unknown-none
+          rustc --version
+          git rev-parse HEAD
+      - name: Build modules and run the production module static gate
+        id: modules
+        continue-on-error: true
+        run: make -j2 modules
+      - name: Build the production code-generation audit object
+        id: audit
+        continue-on-error: true
+        run: make -j2 -C src/nvidia audit-codegen
+      - name: Run the native code-generation static gate
+        id: codegen
+        if: ${{ !cancelled() && steps.audit.outcome == 'success' }}
+        continue-on-error: true
+        run: python3 tools/check_native_codegen.py
+      - name: Report independent kernel-build outcomes
+        if: always()
+        env:
+          CHECKS: >-
+            module_build_and_gate=${{ steps.modules.outcome }}
+            audit_object=${{ steps.audit.outcome }}
+            native_codegen_gate=${{ steps.codegen.outcome }}
+        run: |
+          failed=0
+          printf '## Compile-only kernel checks\n\n| Check | Outcome |\n| --- | --- |\n' >> "$GITHUB_STEP_SUMMARY"
+          for result in $CHECKS; do
+            name="${result%%=*}"
+            outcome="${result#*=}"
+            printf '| %s | %s |\n' "$name" "$outcome" >> "$GITHUB_STEP_SUMMARY"
+            test "$outcome" = success || failed=1
+          done
+          printf '\nNo module is installed or loaded. A successful build does not establish physical P100 CUDA support.\n' >> "$GITHUB_STEP_SUMMARY"
+          exit "$failed"
