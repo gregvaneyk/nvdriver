@@ -51,6 +51,21 @@ python3 tools/vm/run_guest.py
 python3 tools/vm/run_guest.py --iommu
 ```
 
+Where KVM access is unavailable, explicitly select QEMU's TCG software CPU
+emulator for the same EDU guest suite:
+
+```sh
+python3 tools/vm/run_guest.py --accel tcg
+python3 tools/vm/run_guest.py --accel tcg --iommu
+```
+
+KVM remains the default; the runner never switches accelerators automatically.
+TCG uses an emulated CPU without `/dev/kvm` or elevated QEMU privileges, keeps
+the same result checks and 90-second timeout, and writes separate
+`reports/vm-adapter-tcg[-iommu]-validation.json` and serial logs. Reports record
+the selected accelerator and CPU model. TCG results cover the software EDU
+suite, not KVM execution, physical NVIDIA hardware, or CUDA parity.
+
 ## Hardware Testing Safety
 
 - Prefer disposable VFIO QEMU/KVM VMs (`tools/vm/run_vfio_guest.py --bdf <bdf> --driver rust`) over bare-metal testing whenever IOMMU isolation is available.

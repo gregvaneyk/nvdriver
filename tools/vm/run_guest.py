@@ -34,19 +34,29 @@ def _parse_ram_mb(raw):
 def main(argv=None):
     parser = argparse.ArgumentParser()
     parser.add_argument("--iommu", action="store_true")
+    parser.add_argument(
+        "--accel", choices=("kvm", "tcg"), default="kvm",
+        help="QEMU accelerator (default: kvm); tcg explicitly selects software CPU emulation",
+    )
     options = parser.parse_args(argv)
     R = Path(__file__).resolve().parents[2]
     O = R / "target/vm"
-    user = pwd.getpwuid(os.getuid()).pw_name
     ram_mb = _parse_ram_mb(os.environ.get("NV_RS_VM_RAM_MB", "1024"))
-    qemu = (
-        ["qemu-system-x86_64"]
-        if os.access("/dev/kvm", os.R_OK | os.W_OK)
-        else ["sudo", "-n", "-u", user, "-g", "kvm", "qemu-system-x86_64"]
-    )
+    if options.accel == "tcg":
+        # Software CPU emulation neither uses /dev/kvm nor changes credentials.
+        qemu = ["qemu-system-x86_64"]
+        cpu_model = "max"
+    else:
+        user = pwd.getpwuid(os.getuid()).pw_name
+        qemu = (
+            ["qemu-system-x86_64"]
+            if os.access("/dev/kvm", os.R_OK | os.W_OK)
+            else ["sudo", "-n", "-u", user, "-g", "kvm", "qemu-system-x86_64"]
+        )
+        cpu_model = "host"
     args = qemu + [
-        "-machine", "q35,accel=kvm",
-        "-cpu", "host",
+        "-machine", f"q35,accel={options.accel}",
+        "-cpu", cpu_model,
         "-m", ram_mb,
         "-smp", "2",
         "-nodefaults",
@@ -63,7 +73,8 @@ def main(argv=None):
     if options.iommu:
         args[args.index("-append") + 1] += " intel_iommu=on iommu.strict=1"
         args += ["-device", "intel-iommu,intremap=off,caching-mode=on"]
-    suffix = "-iommu" if options.iommu else ""
+    # Keep software-emulated observations separate from existing KVM reports.
+    suffix = ("-tcg" if options.accel == "tcg" else "") + ("-iommu" if options.iommu else "")
     timeout = False
     validation_errors = []
     required_inputs = (O / "vmlinuz", O / "initramfs.cpio.gz", R / "target/vm-module/nv_rs_edu_test.ko")
@@ -117,6 +128,8 @@ def main(argv=None):
         "exit_code": code,
         "timeout": timeout,
         "guest_results": results,
+        "accelerator": options.accel,
+        "cpu_model": cpu_model,
         "command": args,
         "scope": "Real Linux PCI/MMIO/coherent-DMA/IRQ adapters and Rust-backed unpublished GV100-format page tables and coherent instance blocks in QEMU EDU, not NVIDIA hardware or CUDA parity. Production adapter sources use guest-only EDU admission macro.",
         "inputs": input_hashes,

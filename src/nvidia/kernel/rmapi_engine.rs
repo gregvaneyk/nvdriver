@@ -48,6 +48,7 @@ unsafe extern "C" {
     fn nv_rs_rmapi_userd_block_available(gpu_id: u32, block: u32, owner: u64) -> bool;
     fn nv_rs_pci_bar1_bytes(pci: *mut c_void, bytes: *mut u64) -> i32;
     fn nv_rs_bringup_note(pci: *mut c_void, code: u32, value: u32);
+    fn nv_rs_p100_context_diag() -> bool;
     fn nv_rs_os_busy_us(microseconds: u32);
     fn nv_rs_os_schedule_tick();
     fn nv_rs_live_pci_irq() -> bool;
@@ -443,6 +444,8 @@ struct PascalUserdBar1 {
 
 /// Live hardware state of one initialized GPU behind the RM API node.
 pub struct LiveEngine {
+    /// Opt-in first-PBENTRY evidence; never changes interrupt recovery policy.
+    p100_context_diag: nv_rs_core::gpu::p100_context_diag::FirstFault,
     pub active: bool,
     pub gpu_id: u32,
     pub pci: *mut c_void,
@@ -528,6 +531,7 @@ pub struct LiveEngine {
 impl LiveEngine {
     pub const fn new() -> Self {
         Self {
+            p100_context_diag: nv_rs_core::gpu::p100_context_diag::FirstFault::new(),
             active: false,
             gpu_id: 0,
             pci: core::ptr::null_mut(),
@@ -1773,6 +1777,7 @@ impl LiveEngine {
             if i0 == u32::MAX {
                 return;
             }
+            self.capture_p100_pbentry(p as u32, i0);
             if i0 != 0 {
                 self.wr32(0x4_0108 + p * 0x2000, i0);
             }
@@ -1800,6 +1805,31 @@ impl LiveEngine {
             self.wr32(0x259c, fid);
         }
         self.flush_bus();
+    }
+
+    /// Observe the first PBENTRY this acknowledgement helper sees. All reads
+    /// finish before printing; the caller's existing W1C sequence is unchanged.
+    #[inline(never)]
+    fn capture_p100_pbentry(&self, unit: u32, intr0: u32) {
+        if !self.active
+            || self.arch_mode != EngineArchMode::Pascal(ChipId::Gp100)
+            || !unsafe { nv_rs_p100_context_diag() }
+        {
+            return;
+        }
+        let Some(snapshot) = self.p100_context_diag.capture(unit, intr0, |offset| {
+            let mut value = 0;
+            if unsafe { nv_rs_pci_read32(self.pci, u64::from(offset), &mut value) } == 0 {
+                Ok(value)
+            } else {
+                Err(())
+            }
+        }) else {
+            return;
+        };
+        snapshot.notes(self.gpu_id, |code, value| unsafe {
+            nv_rs_bringup_note(self.pci, code, value)
+        });
     }
 
     /// Activates the live engine for `gpu_id` with a live PCI lease, FECS context sizes,
@@ -3053,11 +3083,15 @@ impl LiveEngine {
     fn pramin_read32_checked(&self, phys: u64) -> Option<u32> {
         let saved = self.read_pascal_register(PRAMIN_WIN_REG as u32)?;
         let window = (phys >> 16) as u32;
-        let word = self.write_pascal_register(PRAMIN_WIN_REG, window).ok()
+        let word = self
+            .write_pascal_register(PRAMIN_WIN_REG, window)
+            .ok()
             .filter(|_| self.read_pascal_register(PRAMIN_WIN_REG as u32) == Some(window))
             .and_then(|_| self.read_pci_checked(PRAMIN_BASE + (phys & 0xffff)));
         self.write_pascal_register(PRAMIN_WIN_REG, saved).ok()?;
-        (self.read_pascal_register(PRAMIN_WIN_REG as u32) == Some(saved)).then_some(word).flatten()
+        (self.read_pascal_register(PRAMIN_WIN_REG as u32) == Some(saved))
+            .then_some(word)
+            .flatten()
     }
 
     #[inline(never)]
@@ -3192,7 +3226,8 @@ impl LiveEngine {
         let valid = flushed.is_ok()
             && self.pramin_read32_checked(instance + u64::from(pdb.low.offset))
                 == Some(pdb.low.value)
-            && self.pramin_read32_checked(instance + u64::from(pdb.high.offset)) == Some(pdb.high.value)
+            && self.pramin_read32_checked(instance + u64::from(pdb.high.offset))
+                == Some(pdb.high.value)
             && self.pramin_read32_checked(instance + 0x208) == Some(limit as u32)
             && self.pramin_read32_checked(instance + 0x20c) == Some((limit >> 32) as u32)
             && self.pascal_bar1_tables_match(&layout, table, bytes)
@@ -3226,7 +3261,8 @@ impl LiveEngine {
         });
         let result = (|| {
             self.write_pascal_register(reg, bind)?;
-            if !self.wait_pascal_bar1_bind() || self.read_pascal_register(BAR1_BLOCK) != Some(bind) {
+            if !self.wait_pascal_bar1_bind() || self.read_pascal_register(BAR1_BLOCK) != Some(bind)
+            {
                 return Err(-5);
             }
             let invalidate = self.invalidate_pascal_bar1(table);
@@ -3314,7 +3350,7 @@ impl LiveEngine {
             && binding.ready
             && self.read_pascal_register(BAR1_BLOCK) == Some(binding.programmed_block)
             && self.read_pascal_register(BAR1_USERD_BASE) == Some(binding.programmed_userd))
-            .then_some(binding)
+        .then_some(binding)
     }
 
     pub(crate) fn pascal_userd_offset(&self, address: u64, length: u64, block: u32) -> Option<u64> {
@@ -3372,6 +3408,7 @@ impl LiveEngine {
         vram_bytes: u64,
         vram_probed: bool,
     ) -> Result<(), i32> {
+        self.p100_context_diag.reset();
         self.gpu_id = gpu_id;
         self.pci = pci;
         self.arch_mode = if profile.id.is_maxwell() {
@@ -3783,6 +3820,11 @@ impl LiveEngine {
         if !self.active || self.pci.is_null() {
             return;
         }
+        if self.arch_mode == EngineArchMode::Pascal(ChipId::Gp100)
+            && unsafe { nv_rs_p100_context_diag() }
+        {
+            self.p100_context_diag.service_pass();
+        }
         let fifo = self.rd32(0x2100);
         if fifo == u32::MAX {
             return;
@@ -4140,7 +4182,10 @@ impl Engine for LiveEngine {
     }
 
     fn pascal_userd_slot(&self, _gpu: u32, channel: u32) -> Result<Option<(u64, u64)>, NvStatus> {
-        if !matches!(self.arch_mode, EngineArchMode::Pascal(ChipId::Gp100 | ChipId::Gp104)) {
+        if !matches!(
+            self.arch_mode,
+            EngineArchMode::Pascal(ChipId::Gp100 | ChipId::Gp104)
+        ) {
             return Ok(None);
         }
         let binding = self.live_pascal_userd().ok_or(status::NOT_SUPPORTED)?;
@@ -4184,7 +4229,9 @@ impl Engine for LiveEngine {
             return status::INVALID_ARGUMENT;
         }
         if internal {
-            if self.pramin_zero_pascal_checked(address, slot_bytes).is_err()
+            if self
+                .pramin_zero_pascal_checked(address, slot_bytes)
+                .is_err()
                 || self.flush_pascal_bar1().is_err()
                 || self.pramin_read32_checked(address) != Some(0)
                 || self.pramin_read32_checked(address + slot_bytes - 4) != Some(0)
@@ -4263,10 +4310,8 @@ impl Engine for LiveEngine {
             return status::OK;
         }
         let eng_rl_reg = 0x2284u64 + 8 * u64::from(runlist);
-        let cleared = runlist_wait_loop(
-            || self.rd32(eng_rl_reg),
-            || unsafe { nv_rs_os_busy_us(1) },
-        );
+        let cleared =
+            runlist_wait_loop(|| self.rd32(eng_rl_reg), || unsafe { nv_rs_os_busy_us(1) });
         if cleared {
             self.runlist_pending[rl] = [false; 2];
             status::OK
@@ -4367,7 +4412,9 @@ impl Engine for LiveEngine {
             let ts_scale = ((header[0] >> 16) & 0xf) as u8;
             let ts_timeout = ((header[0] >> 24) & 0xff) as u8;
             let v1 = if self.arch_mode.is_pascal() {
-                let Some(words) = legacy_fifo::encode_pascal_runlist_tsg(tsg_id, tsg_len, ts_scale, ts_timeout) else {
+                let Some(words) =
+                    legacy_fifo::encode_pascal_runlist_tsg(tsg_id, tsg_len, ts_scale, ts_timeout)
+                else {
                     return status::INVALID_ARGUMENT;
                 };
                 words
@@ -4804,14 +4851,22 @@ impl LiveEnginePool {
         golden: &nv_rs_core::gpu::gr_golden::GoldenRegions<'_>,
         runlists: &dyn RunlistOwner,
     ) {
-        if self.engines.iter().any(|e| e.gpu_id == gpu_id && !e.active && e.has_pascal_userd_bar1()) {
+        if self
+            .engines
+            .iter()
+            .any(|e| e.gpu_id == gpu_id && !e.active && e.has_pascal_userd_bar1())
+        {
             return;
         }
         let slot = self
             .engines
             .iter()
             .position(|e| e.active && e.gpu_id == gpu_id)
-            .or_else(|| self.engines.iter().position(|e| !e.active && !e.has_pascal_userd_bar1()));
+            .or_else(|| {
+                self.engines
+                    .iter()
+                    .position(|e| !e.active && !e.has_pascal_userd_bar1())
+            });
         if let Some(idx) = slot {
             self.engines[idx].activate(
                 gpu_id,
@@ -4841,9 +4896,14 @@ impl LiveEnginePool {
         // A failed retirement retains the binding and GPU identity, but no
         // PCI pointer. Retry only on a fresh lease and after a read-only
         // check that the old BAR1 registers have already been restored.
-        if let Some(engine) = self.engines.iter_mut().find(|e| e.gpu_id == gpu_id && e.has_pascal_userd_bar1()) {
+        if let Some(engine) = self
+            .engines
+            .iter_mut()
+            .find(|e| e.gpu_id == gpu_id && e.has_pascal_userd_bar1())
+        {
             engine.pci = pci;
-            let restored = engine.pascal_userd_registers_restored() && engine.flush_pascal_bar1().is_ok();
+            let restored =
+                engine.pascal_userd_registers_restored() && engine.flush_pascal_bar1().is_ok();
             engine.pci = core::ptr::null_mut();
             if !restored {
                 return Err(-16);
@@ -4851,7 +4911,11 @@ impl LiveEnginePool {
             engine.pascal_userd_bar1 = None;
             engine.gpu_id = 0;
         }
-        let engine = self.engines.iter_mut().find(|e| !e.active && !e.has_pascal_userd_bar1()).ok_or(-28)?;
+        let engine = self
+            .engines
+            .iter_mut()
+            .find(|e| !e.active && !e.has_pascal_userd_bar1())
+            .ok_or(-28)?;
         engine.activate_legacy(gpu_id, pci, profile, main_ctx_size, vram_bytes, vram_probed)
     }
 

@@ -1,0 +1,351 @@
+name: P100 offline development checks
+
+on:
+  push:
+    branches: ['hal/p100-*']
+    paths-ignore: ['docs/**']
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: p100-offline-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_BUILD_JOBS: '2'
+  FORMAT_BASE: e8998a8d7e769438d670ae163ce8a2989e7d7bed
+
+jobs:
+  host-tests:
+    if: github.repository == 'gregvaneyk/nvdriver'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - name: Check out this development commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4, verified 2026-12-03
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Install host-only build prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential binutils kmod python3
+      - name: Install the repository-pinned Rust toolchain
+        run: |
+          toolchain=$(python3 -c 'import tomllib; print(tomllib.load(open("rust-toolchain.toml", "rb"))["toolchain"]["channel"])')
+          rustup toolchain install "$toolchain" --profile minimal --component rustfmt --component clippy --target x86_64-unknown-none
+          rustc --version
+          cargo --version
+          git rev-parse HEAD
+      - name: Check formatting of changed Rust files
+        id: fmt
+        continue-on-error: true
+        run: |
+          cargo fmt --all -- --check
+          python3 - <<'PY'
+          import os
+          import subprocess
+          from pathlib import Path
+          base = os.environ['FORMAT_BASE']
+          subprocess.run(['git', 'cat-file', '-e', base + '^{commit}'], check=True)
+          changed = subprocess.check_output([
+              'git', 'diff', '--name-only', '--diff-filter=ACMR', '-z',
+              base, 'HEAD', '--', '*.rs',
+          ])
+          files = [os.fsdecode(p) for p in changed.split(b'\0') if p]
+          if files:
+              print('Formatting scope: ' + ', '.join(files), flush=True)
+              subprocess.run([
+                  'rustfmt', '--edition', '2024', '--check',
+                  '--config', 'skip_children=true', *files,
+              ], check=True)
+          else:
+              print('No Rust files changed from the pinned investigation baseline.')
+          PY
+      - name: Run Clippy for all workspace targets
+        id: clippy
+        continue-on-error: true
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Run the full Rust workspace test suite
+        id: tests
+        continue-on-error: true
+        run: cargo test --locked --workspace
+      - name: Run focused P100 diagnostic unit tests
+        id: p100_unit
+        if: ${{ !cancelled() && hashFiles('src/nvidia/src/gpu/p100_context_diag.rs') != '' }}
+        continue-on-error: true
+        run: cargo test --locked --workspace --lib gpu::p100_context_diag -- --nocapture
+      - name: Run committed host adapter and ownership fixtures
+        id: adapter_fixtures
+        continue-on-error: true
+        run: |
+          failed=0
+          for fixture in device_software software_manager timeout_runtime pf_software dma_bridge clock_store file_cleanup gpu_registry pci_bridge registry_bridge rom_capture_bridge system_memory_bridge thread_state_bridge wpr_shadow_owner; do
+            if sh "tools/test_$fixture.sh"; then
+              printf 'PASS %s\n' "$fixture"
+            else
+              printf 'FAIL %s\n' "$fixture"
+              failed=1
+            fi
+          done
+          for fixture in gpu_firmware_owner lsf_image_owner; do
+            if bash "tools/test_$fixture.sh"; then
+              printf 'PASS %s\n' "$fixture"
+            else
+              printf 'FAIL %s\n' "$fixture"
+              failed=1
+            fi
+          done
+          exit "$failed"
+      - name: Run offline Pascal and static-gate fixture tests
+        id: python
+        continue-on-error: true
+        env:
+          NV_RS_KERNEL_IBT: '1'
+        run: |
+          python3 -m unittest discover -s tests/kernel-module-gate -p 'test_*.py' -v
+          python3 tests/offline/test_oracle_maxwell_pascal.py
+          python3 tests/offline/test_gpfifo_host_time_runlist_and_timeout_oracles.py
+          python3 tests/first-open-verdict/test_runner.py
+          python3 tests/vm/test_result_gate.py
+          python3 tests/vm/test_run_guest_accel.py
+          python3 tests/vm/test_run_guest_report.py
+          python3 tools/generate_hardware.py --check
+      - name: Run the PBENTRY capture regression tests when present
+        id: capture
+        if: ${{ !cancelled() && hashFiles('tests/offline/test_first_pbentry_owned.py') != '' }}
+        continue-on-error: true
+        run: python3 tests/offline/test_first_pbentry_owned.py
+      - name: Run the first-fault log decoder regressions when present
+        id: decoder
+        if: ${{ !cancelled() && hashFiles('tests/offline/test_decode_p100_context_diag.py') != '' }}
+        continue-on-error: true
+        run: python3 tests/offline/test_decode_p100_context_diag.py
+      - name: Compile and analyze the Pascal probe; run only its offline self-test
+        id: c_probe
+        continue-on-error: true
+        run: |
+          mkdir -p target/p100-offline
+          cc -std=c11 -O2 -Wall -Wextra -Werror -fanalyzer tools/pascal_rmapi_fence_probe.c -o target/p100-offline/pascal-rmapi-fence-probe
+          target/p100-offline/pascal-rmapi-fence-probe --self-test
+      - name: Report independent host-check outcomes
+        if: always()
+        env:
+          CHECKS: >-
+            formatting=${{ steps.fmt.outcome }}
+            clippy=${{ steps.clippy.outcome }}
+            workspace_tests=${{ steps.tests.outcome }}
+            p100_unit_tests=${{ steps.p100_unit.outcome }}
+            adapter_fixtures=${{ steps.adapter_fixtures.outcome }}
+            offline_python=${{ steps.python.outcome }}
+            capture_tests=${{ steps.capture.outcome }}
+            decoder_tests=${{ steps.decoder.outcome }}
+            c_probe=${{ steps.c_probe.outcome }}
+        run: |
+          failed=0
+          printf '## Host software checks\n\n| Check | Outcome |\n| --- | --- |\n' >> "$GITHUB_STEP_SUMMARY"
+          for result in $CHECKS; do
+            name="${result%%=*}"
+            outcome="${result#*=}"
+            printf '| %s | %s |\n' "$name" "$outcome" >> "$GITHUB_STEP_SUMMARY"
+            case "$outcome" in success|skipped) ;; *) failed=1 ;; esac
+          done
+          printf '\nSkipped branch-specific tests are not passes. These checks do not validate a physical P100.\n' >> "$GITHUB_STEP_SUMMARY"
+          exit "$failed"
+
+  kernel-build:
+    if: github.repository == 'gregvaneyk/nvdriver'
+    name: kernel-build (${{ matrix.ibt }})
+    strategy:
+      fail-fast: false
+      matrix:
+        ibt: [auto, enforced]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Check out this development commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4, verified 2026-12-03
+        with:
+          persist-credentials: false
+      - name: Install build prerequisites in the disposable GitHub runner
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential binutils kmod libelf-dev linux-headers-generic python3
+          mapfile -t header_dirs < <(printf '%s\n' /usr/src/linux-headers-*-generic | sort -V)
+          kernel_output="${header_dirs[-1]}"
+          test -d "$kernel_output"
+          test -f "$kernel_output/include/generated/autoconf.h"
+          test -f "$kernel_output/.config"
+          printf 'KERNEL_OUTPUT=%s\nKERNEL_SOURCES=%s\nKERNEL_UNAME=%s\n' "$kernel_output" "$kernel_output" "${kernel_output##*/linux-headers-}" >> "$GITHUB_ENV"
+          printf 'Building against installed headers: %s\n' "$kernel_output"
+      - name: Install the repository-pinned Rust toolchain
+        run: |
+          toolchain=$(python3 -c 'import tomllib; print(tomllib.load(open("rust-toolchain.toml", "rb"))["toolchain"]["channel"])')
+          rustup toolchain install "$toolchain" --profile minimal --component rustfmt --component clippy --target x86_64-unknown-none
+          rustc --version
+          git rev-parse HEAD
+      - name: Enable the supported Rust IBT code-generation gate in the separate enforced build
+        if: matrix.ibt == 'enforced'
+        run: echo 'NV_RS_KERNEL_IBT=1' >> "$GITHUB_ENV"
+      - name: Build modules and run the production module static gate
+        id: modules
+        continue-on-error: true
+        run: make -j2 modules
+      - name: Check that the forced IBT gate actually ran
+        id: ibt
+        if: ${{ !cancelled() && matrix.ibt == 'enforced' && steps.modules.outcome == 'success' }}
+        continue-on-error: true
+        run: |
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          report = json.loads(Path('reports/kernel-module-codegen-validation.json').read_text())
+          for field in ('passed', 'ibt_gate_enforced', 'module_checks_run'):
+              if report.get(field) is not True:
+                  raise SystemExit(f'Expected {field}=true, got {report.get(field)!r}')
+          print('IBT-enforced Rust production object and static module gate passed.')
+          print('This does not validate execution on an IBT-enabled kernel.')
+          PY
+      - name: Build the production code-generation audit object
+        id: audit
+        continue-on-error: true
+        run: make -j2 -C src/nvidia audit-codegen
+      - name: Run the native code-generation static gate
+        id: codegen
+        if: ${{ !cancelled() && steps.audit.outcome == 'success' }}
+        continue-on-error: true
+        run: python3 tools/check_native_codegen.py
+      - name: Run the GPU architecture code-generation fixture
+        id: arch_codegen
+        continue-on-error: true
+        run: sh tools/test_gpu_arch_codegen.sh
+      - name: Report independent kernel-build outcomes
+        if: always()
+        env:
+          CHECKS: >-
+            module_build_and_gate=${{ steps.modules.outcome }}
+            audit_object=${{ steps.audit.outcome }}
+            native_codegen_gate=${{ steps.codegen.outcome }}
+            arch_codegen_fixture=${{ steps.arch_codegen.outcome }}
+          IBT_MODE: ${{ matrix.ibt }}
+          IBT_OUTCOME: ${{ steps.ibt.outcome }}
+        run: |
+          failed=0
+          printf '## Compile-only kernel checks\n\n| Check | Outcome |\n| --- | --- |\n' >> "$GITHUB_STEP_SUMMARY"
+          for result in $CHECKS; do
+            name="${result%%=*}"
+            outcome="${result#*=}"
+            printf '| %s | %s |\n' "$name" "$outcome" >> "$GITHUB_STEP_SUMMARY"
+            test "$outcome" = success || failed=1
+          done
+          if test "$IBT_MODE" = enforced; then
+            printf '| forced_ibt_gate | %s |\n' "$IBT_OUTCOME" >> "$GITHUB_STEP_SUMMARY"
+            test "$IBT_OUTCOME" = success || failed=1
+          fi
+          printf '\nNo module is installed or loaded. A successful build does not establish physical P100 CUDA support.\n' >> "$GITHUB_STEP_SUMMARY"
+          exit "$failed"
+
+  qemu-edu:
+    if: github.repository == 'gregvaneyk/nvdriver'
+    name: qemu-edu (explicit TCG)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      NV_RS_VM_RAM_MB: '2048'
+    steps:
+      - name: Check out this development commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4, verified 2026-12-03
+        with:
+          persist-credentials: false
+      - name: Remove recorded fixture outputs before generating fresh evidence
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          for name in (
+              'vm-rust-object-validation.json',
+              'vm-adapter-serial.log', 'vm-adapter-validation.json',
+              'vm-adapter-iommu-serial.log', 'vm-adapter-iommu-validation.json',
+              'vm-adapter-tcg-serial.log', 'vm-adapter-tcg-validation.json',
+              'vm-adapter-tcg-iommu-serial.log', 'vm-adapter-tcg-iommu-validation.json',
+          ):
+              (Path('reports') / name).unlink(missing_ok=True)
+          PY
+      - name: Install EDU guest build tools and select a matching packaged kernel
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential binutils kmod libelf-dev linux-headers-generic qemu-system-x86 busybox-static cpio gzip python3
+          mapfile -t header_dirs < <(printf '%s\n' /usr/src/linux-headers-*-generic | sort -V)
+          kernel_output="${header_dirs[-1]}"
+          test -f "$kernel_output/include/generated/autoconf.h"
+          test -f "$kernel_output/.config"
+          kernel_release="${kernel_output##*/linux-headers-}"
+          kernel_package_dir="$RUNNER_TEMP/p100-edu-kernel"
+          mkdir -p "$kernel_package_dir/extracted"
+          (
+            cd "$kernel_package_dir"
+            apt-get download "linux-image-$kernel_release"
+            shopt -s nullglob
+            packages=(./*.deb)
+            test "${#packages[@]}" -eq 1
+            dpkg-deb --extract "${packages[0]}" extracted
+          )
+          kernel_image="$kernel_package_dir/extracted/boot/vmlinuz-$kernel_release"
+          test -r "$kernel_image"
+          printf 'KERNEL_OUTPUT=%s\nKERNEL_SOURCES=%s\nKERNEL_UNAME=%s\nNV_RS_VMLINUZ=%s\n' "$kernel_output" "$kernel_output" "$kernel_release" "$kernel_image" >> "$GITHUB_ENV"
+          printf 'EDU guest kernel and headers: %s\n' "$kernel_release"
+          qemu-system-x86_64 --version
+          sha256sum "$kernel_image"
+      - name: Install the repository-pinned Rust toolchain
+        run: |
+          toolchain=$(python3 -c 'import tomllib; print(tomllib.load(open("rust-toolchain.toml", "rb"))["toolchain"]["channel"])')
+          rustup toolchain install "$toolchain" --profile minimal --component rustfmt --component clippy --target x86_64-unknown-none
+          rustc --version
+          git rev-parse HEAD
+      - name: Build and statically verify the EDU guest module
+        id: guest_build
+        continue-on-error: true
+        run: sh tools/vm/build_guest_test.sh
+      - name: Build the disposable guest initramfs
+        id: initramfs
+        if: ${{ !cancelled() && steps.guest_build.outcome == 'success' }}
+        continue-on-error: true
+        run: sh tools/vm/build_initramfs.sh
+      - name: Run the EDU guest with explicit TCG software CPU emulation
+        id: guest_plain
+        if: ${{ !cancelled() && steps.initramfs.outcome == 'success' }}
+        continue-on-error: true
+        run: python3 tools/vm/run_guest.py --accel tcg
+      - name: Run the TCG EDU guest with the emulated IOMMU
+        id: guest_iommu
+        if: ${{ !cancelled() && steps.initramfs.outcome == 'success' }}
+        continue-on-error: true
+        run: python3 tools/vm/run_guest.py --accel tcg --iommu
+      - name: Report EDU outcomes and preserve useful serial evidence in the job log
+        if: always()
+        env:
+          CHECKS: >-
+            guest_build_and_static_gate=${{ steps.guest_build.outcome }}
+            initramfs=${{ steps.initramfs.outcome }}
+            guest_plain=${{ steps.guest_plain.outcome }}
+            guest_iommu=${{ steps.guest_iommu.outcome }}
+        run: |
+          failed=0
+          printf '## QEMU EDU checks with explicit TCG CPU emulation\n\n| Check | Outcome |\n| --- | --- |\n' >> "$GITHUB_STEP_SUMMARY"
+          for result in $CHECKS; do
+            name="${result%%=*}"
+            outcome="${result#*=}"
+            printf '| %s | %s |\n' "$name" "$outcome" >> "$GITHUB_STEP_SUMMARY"
+            test "$outcome" = success || failed=1
+          done
+          for serial in reports/vm-adapter-tcg-serial.log reports/vm-adapter-tcg-iommu-serial.log; do
+            if test -f "$serial"; then
+              printf '\nLast 200 lines of %s\n' "$serial"
+              tail -n 200 "$serial"
+            fi
+          done
+          printf '\nThese guests use explicitly selected TCG software CPU emulation and QEMU EDU hardware, with no NIC, physical GPU, PCI passthrough, elevated QEMU privileges, or host module loading. Each guest has a 90-second execution timeout. Guest module loading and poweroff happen inside the disposable guest. A failed build, timeout or incomplete guest result is a failed gate. This does not validate KVM execution or P100 CUDA support.\n' >> "$GITHUB_STEP_SUMMARY"
+          exit "$failed"
